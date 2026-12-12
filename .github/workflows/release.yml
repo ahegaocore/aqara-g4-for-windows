@@ -34,6 +34,23 @@ jobs:
           Copy-Item target\release\aqara-g4-for-windows.exe dist\aqara-g4-for-windows.exe -Force
           $hash = (Get-FileHash dist\aqara-g4-for-windows.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  aqara-g4-for-windows.exe" | Set-Content -Encoding ascii dist\aqara-g4-for-windows.exe.sha256
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $lines = Get-Content CHANGELOG.md
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match "^##\s+$([regex]::Escape($version))(\s|$)") { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "CHANGELOG.md has no section for $version" }
+          $section = @()
+          for ($i = $start; $i -lt $lines.Count; $i++) {
+            if ($i -gt $start -and $lines[$i] -match '^##\s+') { break }
+            $section += $lines[$i]
+          }
+          $section | Set-Content -Encoding utf8 release-notes.md
+          Get-Content release-notes.md
       - name: Create GitHub Release
         shell: pwsh
         env:
@@ -43,4 +60,4 @@ jobs:
             dist\aqara-g4-for-windows.exe `
             dist\aqara-g4-for-windows.exe.sha256 `
             --title "Aqara G4 for Windows $env:GITHUB_REF_NAME" `
-            --generate-notes
+            --notes-file release-notes.md
