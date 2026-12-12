@@ -20,15 +20,13 @@ jobs:
           unzip -q aqara-g4-for-windows-rust.zip -d /tmp/import
           test -d /tmp/import/aqara-g4-for-windows-rust
           rm -rf /tmp/import/aqara-g4-for-windows-rust/.git
-          echo "Files in archive:"
           find /tmp/import/aqara-g4-for-windows-rust -type f | sort
-          echo "File count:"
           find /tmp/import/aqara-g4-for-windows-rust -type f | wc -l
           cp -a /tmp/import/aqara-g4-for-windows-rust/. .
+          mv .github/workflows/release.yml .github/release.yml.import
           rm -f aqara-g4-for-windows-rust.zip
-          rm -f .github/workflows/import-archive.yml
           test -f Cargo.toml
-          test -f .github/workflows/release.yml
+          test -f .github/release.yml.import
           grep -m1 '^version' Cargo.toml || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
