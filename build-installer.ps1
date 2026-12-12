@@ -28,7 +28,8 @@ if (-not $iscc) {
     if (-not $iscc) { throw "ISCC.exe still not found. Install Inno Setup 6 from https://jrsoftware.org/isdl.php and rerun." }
 }
 
-& $iscc "installer\AqaraG4ForWindows.iss"
+$version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+& $iscc "/DMyAppVersion=$version" "installer\AqaraG4ForWindows.iss"
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed" }
-$setup = Get-ChildItem "dist\AqaraG4ForWindows-Setup-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$setup = Get-Item "dist\AqaraG4ForWindows-Setup-$version.exe"
 Write-Host ("Installer: {0} ({1:N1} MB)" -f $setup.FullName, ($setup.Length / 1MB))

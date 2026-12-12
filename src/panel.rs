@@ -69,6 +69,21 @@ pub fn event_priority(rid: &str, text: &str) -> u32 {
     }
 }
 
+/// Classify a changed event for actions (M-053): doorbell/visitor
+/// events get a clickable toast that opens the video; motion-like
+/// events (motion, face, visitor, doorbell) start auto-recording.
+pub fn event_flags(rid: &str, text: &str) -> (bool, bool) {
+    let doorbell = rid == "button_time"
+        || rid == "13.10.85"
+        || text.contains("у двери")
+        || text.contains("звонок");
+    let motion = doorbell
+        || rid == "13.9.85"
+        || text.contains("движение")
+        || text.contains("лицо");
+    (doorbell, motion)
+}
+
 fn looks_like_name(s: &str) -> bool {
     let s = s.trim();
     !s.is_empty()
@@ -379,6 +394,14 @@ mod tests {
         assert_eq!(event_notification_text("13.9.85", &json!(1734020460)), "Обнаружено движение");
         assert_eq!(event_notification_text("13.95.85", &json!(1)), "Распознано лицо");
         assert_eq!(event_notification_text("button_time", &json!(1)), "Кто-то у двери");
+    }
+
+    #[test]
+    fn event_flags_doorbell_and_motion() {
+        assert_eq!(event_flags("button_time", "Кто-то у двери"), (true, true));
+        assert_eq!(event_flags("13.9.85", "Обнаружено движение"), (false, true));
+        assert_eq!(event_flags("13.95.85", "Распознано лицо: Анастасия"), (false, true));
+        assert_eq!(event_flags("13.12.85", "Тревога: демонтаж устройства"), (false, false));
     }
 
     #[test]

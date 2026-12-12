@@ -236,7 +236,10 @@ impl Session {
     /// the root of the frame-loss cascade. Mirrors the Python build,
     /// where asyncio queues datagrams independently of decoding.
     pub fn spawn_receiver(&self) -> std::sync::mpsc::Receiver<Incoming> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        // Bounded (M-055): if decoding ever stalls, datagrams are
+        // dropped (reorder gap flush + keyframe request recover)
+        // instead of queueing without limit in RAM.
+        let (tx, rx) = std::sync::mpsc::sync_channel(8192);
         let socket = self.socket.try_clone().expect("clone UDP socket");
         let key = self.key.clone();
         let peer = self.peer;
@@ -247,8 +250,11 @@ impl Session {
                 match socket.recv_from(&mut buf) {
                     Ok((n, _)) => {
                         let incoming = process_incoming(&key, peer, &socket, &buf[..n]);
-                        if tx.send(incoming).is_err() {
-                            break;
+                        match tx.try_send(incoming) {
+                            Ok(()) => {}
+                            // Full: drop, stay live and bounded.
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
                     Err(_) => continue, // read timeout tick

@@ -10,7 +10,7 @@ use crate::aqara::commands::*;
 use crate::aqara::ioctl;
 use crate::aqara::session::{Incoming, Session};
 use crate::media::avio::{AvioSplitter, ReorderBuffer};
-use crate::media::{AudioDecoder, AudioSink, OpenH264VideoDecoder, RgbaFrame, SymphoniaAacDecoder, VideoDecoder};
+use crate::media::{AudioDecoder, AudioSink, OpenH264VideoDecoder, SharedLatestFrame, SymphoniaAacDecoder, VideoDecoder};
 use crate::recording::Mp4Recorder;
 use serde_json::json;
 use std::collections::HashMap;
@@ -49,7 +49,12 @@ pub fn login_and_devices(region: &str, email: &str, password: &str) -> Result<Ve
 
 pub enum StreamEvent {
     Status(String),
-    Frame(RgbaFrame),
+    // No Frame variant on purpose (M-055): decoded 1080p RGBA is
+    // ~8.3 MB at ~20 fps, and this channel is unbounded. While
+    // the main window was tray-hidden its polling did not run,
+    // so frames queued here at ~166 MB/s — the 19 GB leak.
+    // Frames go only through SharedLatestFrame (one retained
+    // frame, overwritten), which both windows read directly.
     Stats(String),
     Started,
     Stopped,
@@ -71,6 +76,10 @@ pub struct StreamConfig {
     pub did: String,
     pub hub_ip: String,
     pub quality: Quality,
+    /// Direct latest-frame publication for the deferred PiP
+    /// viewport, independent of the (possibly tray-hidden) main
+    /// window's event polling (M-055).
+    pub latest_frame: SharedLatestFrame,
 }
 
 pub struct StreamHandle {
@@ -230,9 +239,26 @@ fn run(
     };
     // Hub IP: manual setting wins; empty = auto via mDNS discovery
     // (Doorbell Repeater announcement), manual stays the fallback.
-    let hub_ip = if cfg.hub_ip.trim().is_empty() {
+    // mDNS runs in parallel with the cloud login + bootstrap below
+    // (M-053): sequentially they stacked up to several seconds on
+    // every start, which is exactly the autostart path.
+    let mdns_rx = if cfg.hub_ip.trim().is_empty() {
         status("Поиск хаба в сети (mDNS)…");
-        match crate::platform::discover_hub_ip_mdns(Duration::from_secs(3)) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::platform::discover_hub_ip_mdns(Duration::from_secs(3)));
+        });
+        Some(rx)
+    } else {
+        None
+    };
+    status("Вход в облако Aqara…");
+    let client = CloudClient::new(&cfg.region).map_err(|e| e.to_string())?;
+    let tokens = client.login(&cfg.email, &cfg.password).map_err(|e| e.to_string())?;
+    status("P2P bootstrap…");
+    let creds = bootstrap::bootstrap(&client, &tokens.token, &cfg.did).map_err(|e| e.to_string())?;
+    let hub_ip = match mdns_rx {
+        Some(rx) => match rx.recv().ok().flatten() {
             Some(ip) => {
                 status(&format!("IP хаба найден через mDNS: {ip}"));
                 ip
@@ -243,15 +269,9 @@ fn run(
                         .into(),
                 )
             }
-        }
-    } else {
-        cfg.hub_ip.trim().to_string()
+        },
+        None => cfg.hub_ip.trim().to_string(),
     };
-    status("Вход в облако Aqara…");
-    let client = CloudClient::new(&cfg.region).map_err(|e| e.to_string())?;
-    let tokens = client.login(&cfg.email, &cfg.password).map_err(|e| e.to_string())?;
-    status("P2P bootstrap…");
-    let creds = bootstrap::bootstrap(&client, &tokens.token, &cfg.did).map_err(|e| e.to_string())?;
 
     status("PPPP-сессия с хабом…");
     let mut sess = Session::new(creds.cipher_key.clone(), creds.did_blob, hub_ip)
@@ -296,7 +316,7 @@ fn run(
     sess.send_ioctl(SESSION_START_REQ, None, 0).map_err(|e| e.to_string())?;
     let _ = ev.send(StreamEvent::Started);
 
-    let result = receive_loop(&mut sess, creds.video_key, quality, audio, ev, cmd, recorder);
+    let result = receive_loop(&mut sess, creds.video_key, quality, audio, ev, cmd, recorder, &cfg.latest_frame);
     let _ = sess.send_ioctl(SESSION_STOP_REQ, None, 0);
     sess.close();
     status("Просмотр остановлен");
@@ -312,6 +332,7 @@ fn receive_loop(
     ev: &Sender<StreamEvent>,
     cmd: &Receiver<StreamCommand>,
     recorder: &mut Option<Mp4Recorder>,
+    latest_frame: &SharedLatestFrame,
 ) -> Result<(), String> {
     let mut video_dec = OpenH264VideoDecoder::new();
     let mut audio_dec = SymphoniaAacDecoder::new();
@@ -464,9 +485,9 @@ fn receive_loop(
                     }
                 }
                 feed(
-                    *ch, video_key, &stale, &mut splitters, &mut video_dec, &mut audio_dec, audio, ev,
+                    *ch, video_key, &stale, &mut splitters, &mut video_dec, &mut audio_dec, audio,
                     &mut decoder_started, &mut frames, &mut stats_frames, &mut stats_bytes,
-                    &mut frame_w, &mut frame_h, recorder,
+                    &mut frame_w, &mut frame_h, recorder, latest_frame,
                 );
             }
         }
@@ -497,9 +518,9 @@ fn receive_loop(
             let payloads = reorders.entry(channel).or_default().push(seq, payload);
             if !payloads.is_empty() {
                 feed(
-                    channel, video_key, &payloads, &mut splitters, &mut video_dec, &mut audio_dec, audio, ev,
+                    channel, video_key, &payloads, &mut splitters, &mut video_dec, &mut audio_dec, audio,
                     &mut decoder_started, &mut frames, &mut stats_frames, &mut stats_bytes,
-                    &mut frame_w, &mut frame_h, recorder,
+                    &mut frame_w, &mut frame_h, recorder, latest_frame,
                 );
             }
         }
@@ -515,7 +536,6 @@ fn feed(
     video_dec: &mut OpenH264VideoDecoder,
     audio_dec: &mut SymphoniaAacDecoder,
     audio: &AudioSink,
-    ev: &Sender<StreamEvent>,
     decoder_started: &mut bool,
     frames: &mut u64,
     stats_frames: &mut u64,
@@ -523,6 +543,7 @@ fn feed(
     frame_w: &mut u32,
     frame_h: &mut u32,
     recorder: &mut Option<Mp4Recorder>,
+    latest_frame: &SharedLatestFrame,
 ) {
     for p in payloads {
         *stats_bytes += p.len() as u64;
@@ -557,7 +578,10 @@ fn feed(
             *frame_h = frame.height;
             *frames += 1;
             *stats_frames += 1;
-            let _ = ev.send(StreamEvent::Frame(frame));
+            // Publish the single retained latest frame; both the
+            // main window and deferred PiP read it directly. Never
+            // queue frames in the unbounded event channel (M-055).
+            latest_frame.lock().unwrap().publish(frame);
         }
     }
 }

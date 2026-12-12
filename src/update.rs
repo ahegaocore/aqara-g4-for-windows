@@ -2,8 +2,8 @@
 //!
 //! Repository: ahegaocore/aqara-g4-for-windows. On startup a
 //! background thread quietly asks the GitHub API for the latest
-//! release (at most once an hour; the «Проверить обновления» button
-//! in «Информация» bypasses the throttle). If a newer version is
+//! release on every startup (the «Проверить обновления» button in
+//! «Информация» does the same on demand). If a newer version is
 //! published, the exe asset is downloaded and verified BEFORE
 //! anything is replaced:
 //!   * the asset URL must be https://github.com/ahegaocore/
@@ -33,7 +33,6 @@ pub const REPO: &str = "ahegaocore/aqara-g4-for-windows";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXE_ASSET: &str = "aqara-g4-for-windows.exe";
 const SHA_ASSET: &str = "aqara-g4-for-windows.exe.sha256";
-const AUTO_CHECK_INTERVAL_SECS: i64 = 3600;
 const MAX_EXE_BYTES: u64 = 200 * 1024 * 1024;
 const MIN_EXE_BYTES: u64 = 500 * 1024;
 
@@ -72,17 +71,6 @@ fn pending_path() -> PathBuf {
 
 fn notice_path() -> PathBuf {
     app_data_dir().join("update-notice.txt")
-}
-
-fn last_check_path() -> PathBuf {
-    app_data_dir().join("update-last-check.txt")
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// One-time notice left by the watchdog (rollback) or a previous
@@ -563,30 +551,25 @@ fn cleanup_stale_helpers() {
     }
 }
 
-/// Background check. Auto checks are throttled to once an hour
-/// (returns None when throttled); manual checks always run.
-pub fn spawn_check(manual: bool) -> Option<Receiver<UpdateEvent>> {
-    if !manual {
-        if let Ok(text) = std::fs::read_to_string(last_check_path()) {
-            if let Ok(last) = text.trim().parse::<i64>() {
-                if now_unix() - last < AUTO_CHECK_INTERVAL_SECS {
-                    return None;
-                }
-            }
-        }
-    }
+/// Background check, run on every startup and on every manual
+/// button press. There is deliberately no time throttle: the
+/// previous once-an-hour gate (M-050) made repeat launches within
+/// the hour skip the check entirely while the UI still claimed
+/// «Проверка обновлений при старте…», so the startup check looked
+/// dead and only the manual button ever reported a result (M-053).
+/// One GitHub API request per launch is well within limits.
+pub fn spawn_check(manual: bool) -> Receiver<UpdateEvent> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         cleanup_stale_helpers();
         let _ = std::fs::create_dir_all(app_data_dir());
-        let _ = std::fs::write(last_check_path(), now_unix().to_string());
         let event = match check_and_prepare() {
             Ok(event) => event,
             Err(message) => UpdateEvent::Failed { manual, message },
         };
         let _ = tx.send(event);
     });
-    Some(rx)
+    rx
 }
 
 // ---------------------------------------------------------------------

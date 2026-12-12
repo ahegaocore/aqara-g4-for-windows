@@ -8,13 +8,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use aqara_g4::aqara::commands::Quality;
-use aqara_g4::media::AudioOutput;
+use aqara_g4::media::{AudioOutput, AudioSink, SharedLatestFrame};
 use aqara_g4::platform::{self, AutostartMode};
-use aqara_g4::settings::Settings;
+use aqara_g4::settings::{Settings, WindowGeometry};
 use aqara_g4::stream::{self, Device, StreamConfig, StreamEvent, StreamHandle};
 use aqara_g4::update::{self, PreparedUpdate, UpdateEvent};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use eframe::egui;
 
 /// Cloud background worker: read-only device panel + event polling
@@ -26,7 +27,8 @@ enum CloudCmd {
 
 enum CloudMsg {
     Panel(Vec<String>, Vec<String>),
-    Notify(String, String),
+    /// title, text, doorbell (clickable toast), motion (auto-record)
+    Notify(String, String, bool, bool),
     History(Vec<String>),
 }
 
@@ -81,7 +83,7 @@ fn spawn_cloud_worker(
                 // (motion + face + visitor). Collect this poll's
                 // changes and toast only the most meaningful text
                 // (named face wins); all distinct texts go to history.
-                let mut changes: Vec<(u32, String)> = Vec::new();
+                let mut changes: Vec<(u32, String, bool, bool)> = Vec::new();
                 for (key, value) in current {
                     let marker = (did.clone(), key.clone());
                     let changed = seen.get(&marker) != Some(&value);
@@ -92,22 +94,29 @@ fn spawn_cloud_worker(
                     if baseline_done && changed && meaningful {
                         let text = panel::event_notification_text(&key, &value);
                         let priority = panel::event_priority(&key, &text);
-                        if !changes.iter().any(|(_, t)| *t == text) {
-                            changes.push((priority, text));
+                        if !changes.iter().any(|(_, t, _, _)| *t == text) {
+                            let (doorbell, motion) = panel::event_flags(&key, &text);
+                            changes.push((priority, text, doorbell, motion));
                         }
                     }
                     seen.insert(marker, value);
                 }
                 if !changes.is_empty() {
-                    changes.sort_by_key(|(priority, _)| *priority);
-                    for (_, text) in &changes {
+                    changes.sort_by_key(|(priority, _, _, _)| *priority);
+                    for (_, text, _, _) in &changes {
                         let entries = aqara_g4::history::append(name, text);
                         let _ = msg_tx.send(CloudMsg::History(
                             aqara_g4::history::format_entries(&entries),
                         ));
                     }
-                    if let Some((_, best)) = changes.last() {
-                        let _ = msg_tx.send(CloudMsg::Notify(name.clone(), best.clone()));
+                    if let Some((_, best, doorbell, _)) = changes.last() {
+                        let motion = changes.iter().any(|(_, _, _, m)| *m);
+                        let _ = msg_tx.send(CloudMsg::Notify(
+                            name.clone(),
+                            best.clone(),
+                            *doorbell,
+                            motion,
+                        ));
                     }
                 }
             }
@@ -211,14 +220,21 @@ fn main() -> eframe::Result<()> {
     }
     let autostart_mode = AutostartMode::parse_argv(&argv);
     let settings = Settings::load();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([360.0, 292.0])
-            .with_resizable(false)
-            .with_title("Aqara G4 for Windows")
-            .with_icon(load_app_icon()),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([360.0, 292.0])
+        .with_resizable(false)
+        .with_title("Aqara G4 for Windows")
+        .with_icon(load_app_icon());
+    // Restore the saved main-window corner already for the login
+    // window, so autostart does not flash at a default position
+    // before the main geometry is applied after login (M-054).
+    if let Some(g) = settings
+        .main_window
+        .and_then(|g| g.sanitized(560.0, 7680.0, 320.0, 4320.0))
+    {
+        viewport = viewport.with_position([g.x, g.y]);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "Aqara G4 for Windows",
         options,
@@ -235,7 +251,18 @@ fn main() -> eframe::Result<()> {
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(31, 111, 235);
             visuals.selection.bg_fill = egui::Color32::from_rgb(31, 111, 235);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new(settings, autostart_mode)))
+            #[allow(unused_mut)]
+            let mut app = App::new(settings, autostart_mode);
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(RawWindowHandle::Win32(handle)) =
+                    cc.window_handle().map(|h| h.as_raw())
+                {
+                    app.root_hwnd = handle.hwnd.get();
+                }
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -258,6 +285,62 @@ struct PipResize {
     edge: PipEdge,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PipCommand {
+    Close,
+    Fullscreen,
+    Quit,
+}
+
+/// State shared between the main window and the deferred PiP
+/// viewport (M-055). PiP must keep repainting while the main
+/// window is hidden in the tray: an immediate viewport is only
+/// rendered from the parent's pass, and a hidden parent gets no
+/// redraws on Windows, so PiP froze on its last frame. A deferred
+/// viewport repaints on its own cycle while the parent sleeps;
+/// everything it needs (texture, controls, geometry, commands
+/// back to the main window) therefore lives behind this mutex.
+/// Frames themselves arrive via SharedLatestFrame, published
+/// directly by the stream thread.
+struct PipShared {
+    texture: Option<egui::TextureHandle>,
+    texture_seq: Option<u64>,
+    muted: bool,
+    volume: f32,
+    /// Set by PiP controls; the main window folds them into
+    /// settings on its next pass (it may be tray-hidden meanwhile).
+    controls_dirty: bool,
+    audio: Option<AudioSink>,
+    resize: Option<PipResize>,
+    aspect_applied: Option<f32>,
+    geometry: Option<WindowGeometry>,
+    command: Option<PipCommand>,
+    /// Tray menu ids received by the deferred PiP viewport while
+    /// the root window is tray-hidden (M-056); the root folds
+    /// them in on its next pass.
+    pending_tray: Vec<String>,
+    root_hwnd: isize,
+}
+
+impl Default for PipShared {
+    fn default() -> Self {
+        Self {
+            texture: None,
+            texture_seq: None,
+            muted: true,
+            volume: 0.5,
+            controls_dirty: false,
+            audio: None,
+            resize: None,
+            aspect_applied: None,
+            geometry: None,
+            command: None,
+            pending_tray: Vec::new(),
+            root_hwnd: 0,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 enum Screen {
     Login,
@@ -271,10 +354,35 @@ struct App {
     status: String,
     muted: bool, // always true at launch (Council)
     pip_open: bool,
-    pip_resize: Option<PipResize>,
-    pip_aspect_applied: Option<f32>,
+    /// Main window hides to the tray while PiP is open (Council
+    /// addition M-054); the hide is deferred until any fullscreen
+    /// exit has actually landed, so the two commands cannot race.
+    pip_hide_pending: bool,
+    pip_shared: Arc<Mutex<PipShared>>,
+    latest_frame: SharedLatestFrame,
     aspect_target: Option<egui::Vec2>,
     fullscreen: bool,
+    /// Deadline for a PiP -> fullscreen transition (M-054). Closing
+    /// PiP while another application is active can hand foreground
+    /// back to that application before the root window is restored,
+    /// so a single Fullscreen(true) command is lost and the main
+    /// window stays minimized/behind. Until the viewport reports
+    /// fullscreen (or this deadline passes), poll() restores,
+    /// focuses and re-issues the command.
+    fullscreen_request_until: Option<std::time::Instant>,
+    /// Root window HWND on Windows (0 elsewhere/unknown), captured
+    /// at startup for direct restore/foreground (M-054).
+    root_hwnd: isize,
+    /// Snapshot of saved PiP geometry taken when PiP opens; the
+    /// viewport builder must not follow live tracking, or it would
+    /// fight the user's drag/resize (M-054).
+    pip_restore: Option<WindowGeometry>,
+    /// Do not track main geometry until the post-login restore
+    /// commands have landed, or the login window geometry would
+    /// overwrite the saved main geometry.
+    main_geometry_restore_until: Option<std::time::Instant>,
+    /// Debounce for geometry saves while dragging/resizing.
+    geometry_dirty_since: Option<std::time::Instant>,
     autostart_mode: Option<AutostartMode>,
     texture: Option<egui::TextureHandle>,
     audio: AudioOutput,
@@ -289,8 +397,15 @@ struct App {
     history_lines: Vec<String>,
     recording_lines: Vec<String>,
     last_frame: Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
+    last_frame_seq: Option<u64>,
     recording: bool,
     recording_since: Option<std::time::Instant>,
+    /// Motion auto-recording (M-053): started by a motion event,
+    /// stops 60 s after the last one; manual recording wins.
+    auto_recording: bool,
+    auto_recording_until: Option<std::time::Instant>,
+    notify_click_tx: Sender<()>,
+    notify_click_rx: Receiver<()>,
     cloud_tx: Option<Sender<CloudCmd>>,
     cloud_rx: Option<Receiver<CloudMsg>>,
     update_status: String,
@@ -324,16 +439,40 @@ impl App {
         } else {
             String::new()
         };
+        let (notify_click_tx, notify_click_rx) = channel();
+        // Self-heal autostart (M-053): if it is enabled in settings,
+        // rewrite the HKCU Run entry to THIS exe and mode on every
+        // launch. Enabling it once in a dev/Downloads build and
+        // later installing (or moving the exe) otherwise left
+        // Windows launching a stale path, i.e. autostart silently
+        // did nothing after reboot.
+        if settings.autostart_enabled {
+            let mode = AutostartMode::parse_argv(&[format!(
+                "--autostart-mode={}",
+                settings.autostart_mode
+            )])
+            .unwrap_or(AutostartMode::Window);
+            platform::apply_autostart(true, mode);
+        }
         Self {
             screen: Screen::Login,
             password,
             status: initial_status,
             muted: true,
             pip_open: false,
-            pip_resize: None,
-            pip_aspect_applied: None,
+            pip_hide_pending: false,
+            pip_shared: Arc::new(Mutex::new(PipShared {
+                volume: settings.volume,
+                ..Default::default()
+            })),
+            latest_frame: Arc::new(Mutex::new(Default::default())),
             aspect_target: None,
             fullscreen: false,
+            fullscreen_request_until: None,
+            root_hwnd: 0,
+            pip_restore: None,
+            main_geometry_restore_until: None,
+            geometry_dirty_since: None,
             autostart_mode,
             texture: None,
             audio: AudioOutput::new(settings.volume),
@@ -348,8 +487,13 @@ impl App {
             history_lines: Vec::new(),
             recording_lines: aqara_g4::history::list_recordings(),
             last_frame: None,
+            last_frame_seq: None,
             recording: false,
             recording_since: None,
+            auto_recording: false,
+            auto_recording_until: None,
+            notify_click_tx,
+            notify_click_rx,
             cloud_tx: None,
             cloud_rx: None,
             // Rollback notice from the watchdog wins the first status;
@@ -358,7 +502,7 @@ impl App {
                 format!("Версия {}. Проверка обновлений при старте…", update::CURRENT_VERSION)
             }),
             update_ready: None,
-            update_rx: update::spawn_check(false),
+            update_rx: Some(update::spawn_check(false)),
             // If we are the freshly swapped-in version, confirm after
             // ~5 s of running so the watchdog drops the old exe.
             update_confirm_at: update::pending_confirmation()
@@ -366,6 +510,224 @@ impl App {
             #[cfg(windows)]
             tray: build_tray(&settings),
             settings,
+        }
+    }
+
+    fn mark_geometry_dirty(&mut self) {
+        if self.geometry_dirty_since.is_none() {
+            self.geometry_dirty_since = Some(std::time::Instant::now());
+        }
+    }
+
+    fn save_geometry_if_stable(&mut self) {
+        if let Some(since) = self.geometry_dirty_since {
+            if since.elapsed() >= std::time::Duration::from_millis(700) {
+                self.geometry_dirty_since = None;
+                self.settings.save();
+            }
+        }
+    }
+
+    /// Apply saved main-window position/size/maximized after login
+    /// (autostart included); default size when nothing is saved.
+    fn apply_main_geometry(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        match self
+            .settings
+            .main_window
+            .and_then(|g| g.sanitized(560.0, 7680.0, 320.0, 4320.0))
+        {
+            Some(g) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(g.x, g.y)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(g.width, g.height)));
+                if g.maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+            }
+            None => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    [1100.0, 1100.0 * 9.0 / 16.0 + 38.0].into(),
+                ));
+            }
+        }
+        self.main_geometry_restore_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+    }
+
+    /// Track main-window geometry for the next launch. Maximized
+    /// only flips the flag — the last normal geometry is kept, so
+    /// un-maximizing after a restart returns to the same place.
+    fn track_main_geometry(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Main || self.fullscreen || self.pip_open {
+            return;
+        }
+        if let Some(until) = self.main_geometry_restore_until {
+            if std::time::Instant::now() < until {
+                return;
+            }
+            self.main_geometry_restore_until = None;
+        }
+        let (outer, inner, maximized, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.maximized, v.minimized)
+        });
+        if minimized == Some(true) {
+            return;
+        }
+        if maximized == Some(true) {
+            if let Some(g) = &mut self.settings.main_window {
+                if !g.maximized {
+                    g.maximized = true;
+                    self.mark_geometry_dirty();
+                }
+            }
+            return;
+        }
+        let (Some(outer), Some(inner)) = (outer, inner) else { return };
+        let g = WindowGeometry {
+            x: outer.min.x,
+            y: outer.min.y,
+            width: inner.width(),
+            height: inner.height(),
+            maximized: false,
+        };
+        if self.settings.main_window.map(|old| !old.approx_eq(g)).unwrap_or(true) {
+            self.settings.main_window = Some(g);
+            self.mark_geometry_dirty();
+        }
+    }
+
+    /// Open PiP and minimize the main window to the tray: only the
+    /// PiP window stays on screen, the tray icon remains (M-054).
+    fn open_pip(&mut self, ctx: &egui::Context) {
+        self.settings.save();
+        self.pip_restore = self
+            .settings
+            .pip_window
+            .and_then(|g| g.sanitized(240.0, 1920.0, 135.0, 1080.0));
+        self.pip_open = true;
+        {
+            let mut shared = self.pip_shared.lock().unwrap();
+            shared.muted = self.muted;
+            shared.volume = self.settings.volume;
+            shared.controls_dirty = false;
+            shared.audio = Some(self.audio.sink());
+            shared.resize = None;
+            shared.aspect_applied = None;
+            shared.command = None;
+            shared.root_hwnd = self.root_hwnd;
+            // Seed with the texture the main window already shows,
+            // so PiP does not start black; the sequence guard then
+            // uploads only genuinely new frames.
+            if shared.texture.is_none() {
+                shared.texture = self.texture.clone();
+                shared.texture_seq =
+                    self.latest_frame.lock().unwrap().snapshot().map(|(seq, _)| seq);
+            }
+        }
+        self.pip_hide_pending = true;
+        ctx.request_repaint();
+    }
+
+    /// Close PiP and bring the main window back from the tray.
+    fn close_pip(&mut self, ctx: &egui::Context) {
+        self.settings.save();
+        self.pip_open = false;
+        {
+            let mut shared = self.pip_shared.lock().unwrap();
+            shared.resize = None;
+            shared.aspect_applied = None;
+            shared.command = None;
+        }
+        self.restore_main_window(ctx);
+    }
+
+    fn restore_main_window(&mut self, ctx: &egui::Context) {
+        self.pip_hide_pending = false;
+        platform::bring_window_to_front(self.root_hwnd);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Hide the main window to the tray once PiP is open and any
+    /// fullscreen exit has landed. Called from poll() every frame.
+    fn poll_pip_hide(&mut self, ctx: &egui::Context) {
+        if !should_hide_main_for_pip(
+            self.pip_open,
+            self.pip_hide_pending,
+            ctx.input(|i| i.viewport().fullscreen),
+        ) {
+            if self.pip_hide_pending {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            return;
+        }
+        self.pip_hide_pending = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Enter fullscreen on the root window. The request stays
+    /// pending until egui reports the viewport really is fullscreen:
+    /// when PiP was just closed while another app held foreground,
+    /// Windows can drop a one-shot Fullscreen(true) sent to a
+    /// minimized/unfocused root window (M-054).
+    fn enter_fullscreen(&mut self, ctx: &egui::Context) {
+        self.pip_hide_pending = false;
+        self.fullscreen = true;
+        self.fullscreen_request_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        // Direct Win32 restore/foreground first, while the click
+        // that asked for fullscreen still gives this process
+        // foreground rights (M-054).
+        platform::bring_window_to_front(self.root_hwnd);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn exit_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = false;
+        self.fullscreen_request_until = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+    }
+
+    /// Drive a pending fullscreen request (see enter_fullscreen).
+    /// Called from poll() every frame.
+    fn poll_fullscreen_request(&mut self, ctx: &egui::Context) {
+        let Some(until) = self.fullscreen_request_until else { return };
+        let (fullscreen, focused, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.fullscreen, v.focused, v.minimized)
+        });
+        match fullscreen_request_action(fullscreen, focused, minimized, std::time::Instant::now() >= until) {
+            FullscreenRequestAction::Done => {
+                self.fullscreen_request_until = None;
+            }
+            FullscreenRequestAction::GiveUp => {
+                // Never leave the UI claiming fullscreen (overlay
+                // bar, hidden bottom panel) when the window is not.
+                self.fullscreen_request_until = None;
+                self.fullscreen = false;
+                self.status = "Не удалось перейти на весь экран".into();
+            }
+            FullscreenRequestAction::RestoreAndFocus => {
+                platform::bring_window_to_front(self.root_hwnd);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            FullscreenRequestAction::EnterFullscreen => {
+                platform::bring_window_to_front(self.root_hwnd);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
     }
 
@@ -565,6 +927,12 @@ impl App {
             return;
         };
         self.texture = None;
+        self.latest_frame.lock().unwrap().clear();
+        {
+            let mut shared = self.pip_shared.lock().unwrap();
+            shared.texture = None;
+            shared.texture_seq = None;
+        }
         self.stream = Some(stream::spawn(
             StreamConfig {
                 region: self.settings.region.clone(),
@@ -573,6 +941,7 @@ impl App {
                 did,
                 hub_ip: self.settings.hub_ip.clone(),
                 quality: Quality::from_settings(&self.settings.quality),
+                latest_frame: self.latest_frame.clone(),
             },
             self.audio.sink(),
         ));
@@ -605,6 +974,25 @@ impl App {
         };
     }
 
+    /// Motion event: start recording if enabled and not already
+    /// recording; each new motion extends the clip by 60 s.
+    fn motion_detected(&mut self) {
+        if !self.settings.motion_recording || self.screen != Screen::Main {
+            return;
+        }
+        self.auto_recording_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        if !self.recording && !self.auto_recording {
+            if let Some(stream) = &self.stream {
+                self.auto_recording = true;
+                stream.toggle_recording();
+                self.status = "Движение: запись видео начата автоматически".into();
+            }
+        } else if self.auto_recording {
+            self.status = "Движение: запись продлена".into();
+        }
+    }
+
     fn apply_update(&mut self, ctx: &egui::Context) {
         let Some(prepared) = self.update_ready.clone() else { return };
         if self.recording {
@@ -633,7 +1021,73 @@ impl App {
         }
     }
 
+    /// Fold deferred-PiP state back into the main window: geometry
+    /// and control changes made while it was tray-hidden, the
+    /// texture PiP uploaded meanwhile, and PiP commands (close /
+    /// fullscreen), which wake the root window from PiP itself.
+    fn sync_pip_shared(&mut self, ctx: &egui::Context) {
+        let (geometry, controls, texture, command, pending_tray) = {
+            let mut shared = self.pip_shared.lock().unwrap();
+            let controls = if shared.controls_dirty {
+                shared.controls_dirty = false;
+                Some((shared.muted, shared.volume))
+            } else {
+                None
+            };
+            (
+                shared.geometry,
+                controls,
+                shared.texture.clone(),
+                shared.command.take(),
+                std::mem::take(&mut shared.pending_tray),
+            )
+        };
+        if let Some(g) = geometry {
+            if self.settings.pip_window.map(|old| !old.approx_eq(g)).unwrap_or(true) {
+                self.settings.pip_window = Some(g);
+                self.mark_geometry_dirty();
+            }
+        }
+        if let Some((muted, volume)) = controls {
+            self.muted = muted;
+            self.settings.volume = volume;
+            self.mark_geometry_dirty();
+        }
+        if texture.is_some() {
+            self.texture = texture;
+        }
+        for id in pending_tray {
+            self.handle_tray_id(ctx, &id);
+        }
+        match command {
+            Some(PipCommand::Quit) => {
+                self.pip_open = false;
+                self.settings.save();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(PipCommand::Close) if self.pip_open => self.close_pip(ctx),
+            Some(PipCommand::Fullscreen) if self.pip_open => {
+                self.pip_open = false;
+                {
+                    let mut shared = self.pip_shared.lock().unwrap();
+                    shared.resize = None;
+                    shared.aspect_applied = None;
+                }
+                self.settings.save();
+                // Restore + focus first, request stays pending until
+                // the viewport reports fullscreen (M-054).
+                self.enter_fullscreen(ctx);
+            }
+            _ => {}
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
+        self.sync_pip_shared(ctx);
+        self.poll_fullscreen_request(ctx);
+        self.poll_pip_hide(ctx);
+        self.track_main_geometry(ctx);
+        self.save_geometry_if_stable();
         if self.autologin_pending {
             self.autologin_pending = false;
             self.start_login();
@@ -684,24 +1138,68 @@ impl App {
                     ctx.request_repaint_after(std::time::Duration::from_millis(500));
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Checker thread died without an event: never
+                    // leave the status claiming a check is running.
                     self.update_rx = None;
+                    self.update_status = format!(
+                        "Версия {}. Проверка обновлений не завершилась.",
+                        update::CURRENT_VERSION
+                    );
                 }
             }
         }
-        if let Some(rx) = &self.cloud_rx {
-            while let Ok(msg) = rx.try_recv() {
+        let cloud_msgs: Vec<CloudMsg> = match &self.cloud_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        {
+            for msg in cloud_msgs {
                 match msg {
                     CloudMsg::Panel(lines, event_lines) => {
                         self.panel_lines = lines;
                         self.event_lines = event_lines;
                     }
-                    CloudMsg::Notify(title, text) => {
-                        platform::notify(&title, &text);
+                    CloudMsg::Notify(title, text, doorbell, motion) => {
+                        if doorbell {
+                            platform::notify_clickable(
+                                &title,
+                                &text,
+                                self.notify_click_tx.clone(),
+                            );
+                        } else {
+                            platform::notify(&title, &text);
+                        }
                         self.status = format!("{title}: {text}");
+                        if motion {
+                            self.motion_detected();
+                        }
                     }
                     CloudMsg::History(lines) => {
                         self.history_lines = lines;
                     }
+                }
+            }
+        }
+        // Doorbell toast click: bring the video window forward.
+        while self.notify_click_rx.try_recv().is_ok() {
+            self.close_pip(ctx);
+            if self.screen == Screen::Main && self.stream.is_none() {
+                self.start_stream();
+            }
+        }
+        // Motion auto-recording stop (60 s after last motion).
+        if self.auto_recording {
+            if let Some(until) = self.auto_recording_until {
+                if std::time::Instant::now() >= until {
+                    self.auto_recording = false;
+                    self.auto_recording_until = None;
+                    if self.recording {
+                        if let Some(stream) = &self.stream {
+                            stream.toggle_recording();
+                        }
+                    }
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
                 }
             }
         }
@@ -720,13 +1218,10 @@ impl App {
                     self.persist_login();
                     self.devices = devices;
                     self.screen = Screen::Main;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize([1100.0, 1100.0 * 9.0 / 16.0 + 38.0].into()));
+                    self.apply_main_geometry(ctx);
                     match self.autostart_mode {
-                        Some(AutostartMode::Fullscreen) => {
-                            self.fullscreen = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                        }
-                        Some(AutostartMode::Pip) => self.pip_open = true,
+                        Some(AutostartMode::Fullscreen) => self.enter_fullscreen(ctx),
+                        Some(AutostartMode::Pip) => self.open_pip(ctx),
                         _ => {}
                     }
                     let devices: Vec<(String, String)> = self
@@ -761,15 +1256,17 @@ impl App {
             } }
         }
         if let Some(stream) = &self.stream {
-            let mut latest = None;
             while let Ok(ev) = stream.events.try_recv() {
                 match ev {
-                    StreamEvent::Frame(f) => latest = Some(f),
                     StreamEvent::Status(s) => self.status = s,
                     StreamEvent::Stats(s) => self.stats = s,
                     StreamEvent::Error(e) => self.status = format!("Ошибка: {e}"),
                     StreamEvent::Recording(active, path) => {
                         self.recording = active;
+                        if !active {
+                            self.auto_recording = false;
+                            self.auto_recording_until = None;
+                        }
                         self.recording_since =
                             if active { Some(std::time::Instant::now()) } else { None };
                         if !active {
@@ -784,17 +1281,40 @@ impl App {
                     StreamEvent::Started | StreamEvent::Stopped => {}
                 }
             }
-            if let Some(f) = latest {
-                self.last_frame = Some((f.width, f.height, f.rgba.clone()));
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [f.width as usize, f.height as usize],
-                    &f.rgba,
-                );
-                match &mut self.texture {
-                    Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.texture =
-                            Some(ctx.load_texture("video", image, egui::TextureOptions::LINEAR));
+            // Frames are read from the single retained latest
+            // frame, never queued (M-055 leak: unbounded Frame
+            // events at ~166 MB/s while tray-hidden). Upload only
+            // on a new sequence, and skip the upload if deferred
+            // PiP already uploaded this exact frame into the
+            // shared texture.
+            if let Some((seq, f)) = self.latest_frame.lock().unwrap().snapshot() {
+                if self.last_frame_seq != Some(seq) {
+                    self.last_frame_seq = Some(seq);
+                    self.last_frame = Some((f.width, f.height, f.rgba.clone()));
+                    let pip_uploaded = {
+                        let shared = self.pip_shared.lock().unwrap();
+                        shared.texture_seq == Some(seq) && shared.texture.is_some()
+                    };
+                    if !pip_uploaded {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [f.width as usize, f.height as usize],
+                            &f.rgba,
+                        );
+                        match &mut self.texture {
+                            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                            None => {
+                                self.texture = Some(ctx.load_texture(
+                                    "video",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        // Keep PiP's shared texture in step so it
+                        // does not re-upload the same frame.
+                        let mut shared = self.pip_shared.lock().unwrap();
+                        shared.texture = self.texture.clone();
+                        shared.texture_seq = Some(seq);
                     }
                 }
             }
@@ -805,59 +1325,74 @@ impl App {
     #[cfg(windows)]
     fn poll_tray(&mut self, ctx: &egui::Context) {
         while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            let id: &str = event.id.as_ref();
-            match id {
-                "open" => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                "autostart" => {
-                    if let Some(tray) = &self.tray {
-                        self.settings.autostart_enabled = tray.autostart_item.is_checked();
-                    }
-                    self.settings.save();
-                    let mode = AutostartMode::parse_argv(&[format!(
-                        "--autostart-mode={}",
-                        self.settings.autostart_mode
-                    )])
-                    .unwrap_or(AutostartMode::Window);
-                    let ok = platform::apply_autostart(self.settings.autostart_enabled, mode);
-                    self.status = if ok && self.settings.autostart_enabled {
-                        "Автозапуск вместе с Windows включён".into()
-                    } else if ok {
-                        "Автозапуск выключен".into()
-                    } else {
-                        "Не удалось изменить автозапуск".into()
-                    };
-                }
-                _ if id.starts_with("mode-") => {
-                    let mode_arg = &id["mode-".len()..];
-                    self.settings.autostart_mode = mode_arg.to_string();
-                    self.settings.save();
-                    if let Some(tray) = &self.tray {
-                        for (mode, item) in &tray.mode_items {
-                            item.set_checked(mode.arg() == mode_arg);
-                        }
-                    }
-                    if self.settings.autostart_enabled {
-                        let mode = AutostartMode::parse_argv(&[format!(
-                            "--autostart-mode={mode_arg}"
-                        )])
-                        .unwrap_or(AutostartMode::Window);
-                        platform::apply_autostart(true, mode);
-                    }
-                }
-                _ => {}
-            }
+            let id: String = event.id.as_ref().to_string();
+            self.handle_tray_id(ctx, &id);
         }
         while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
             if let tray_icon::TrayIconEvent::DoubleClick { .. } = event {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.close_pip(ctx);
             }
         }
     }
+
+    #[cfg(windows)]
+    fn handle_tray_id(&mut self, ctx: &egui::Context, id: &str) {
+        match id {
+            "open" => self.close_pip(ctx),
+            "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "autostart" => {
+                // Explicit toggle from settings (muda also flips
+                // the check mark itself); the registry result
+                // decides, and a failure reverts both.
+                let enabled = !self.settings.autostart_enabled;
+                let mode = AutostartMode::parse_argv(&[format!(
+                    "--autostart-mode={}",
+                    self.settings.autostart_mode
+                )])
+                .unwrap_or(AutostartMode::Window);
+                let ok = platform::apply_autostart(enabled, mode);
+                if ok {
+                    self.settings.autostart_enabled = enabled;
+                }
+                if let Some(tray) = &self.tray {
+                    tray.autostart_item.set_checked(self.settings.autostart_enabled);
+                }
+                self.settings.save();
+                self.status = if ok && enabled {
+                    "Автозапуск вместе с Windows включён".into()
+                } else if ok {
+                    "Автозапуск выключен".into()
+                } else {
+                    "Не удалось изменить автозапуск".into()
+                };
+            }
+            _ if id.starts_with("mode-") => {
+                let mode_arg = &id["mode-".len()..];
+                self.settings.autostart_mode = mode_arg.to_string();
+                self.settings.save();
+                if let Some(tray) = &self.tray {
+                    for (mode, item) in &tray.mode_items {
+                        item.set_checked(mode.arg() == mode_arg);
+                    }
+                }
+                if self.settings.autostart_enabled {
+                    let mode = AutostartMode::parse_argv(&[format!(
+                        "--autostart-mode={mode_arg}"
+                    )])
+                    .unwrap_or(AutostartMode::Window);
+                    self.status = if platform::apply_autostart(true, mode) {
+                        "Режим автозапуска обновлён".into()
+                    } else {
+                        "Не удалось обновить режим автозапуска".into()
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn handle_tray_id(&mut self, _ctx: &egui::Context, _id: &str) {}
 
     #[cfg(not(windows))]
     fn poll_tray(&mut self, _ctx: &egui::Context) {}
@@ -941,6 +1476,9 @@ impl App {
             )
             .clicked()
             {
+                // Manual control wins over motion auto-recording.
+                self.auto_recording = false;
+                self.auto_recording_until = None;
                 if let Some(stream) = &self.stream {
                     stream.toggle_recording();
                 }
@@ -957,16 +1495,21 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, Icon::Fullscreen, "На весь экран").clicked() {
-                self.fullscreen = !self.fullscreen;
                 self.pip_open = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                if self.fullscreen {
+                    self.exit_fullscreen(ctx);
+                } else {
+                    self.enter_fullscreen(ctx);
+                }
             }
             if icon_button(ui, Icon::Pip, "Картинка в картинке").clicked() {
-                self.pip_open = !self.pip_open;
-                self.pip_aspect_applied = None;
-                if self.pip_open && self.fullscreen {
-                    self.fullscreen = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                if self.pip_open {
+                    self.close_pip(ctx);
+                } else {
+                    if self.fullscreen {
+                        self.exit_fullscreen(ctx);
+                    }
+                    self.open_pip(ctx);
                 }
             }
             if icon_button(ui, Icon::Info, "Информация").clicked() {
@@ -1051,6 +1594,15 @@ impl App {
                 }
                 ui.separator();
                 ui.heading("Записи и снимки");
+                if ui
+                    .checkbox(
+                        &mut self.settings.motion_recording,
+                        "Запись по движению автоматически (60 с)",
+                    )
+                    .changed()
+                {
+                    self.settings.save();
+                }
                 if self.recording_lines.is_empty() {
                     ui.label("Пока пусто. Снимок и запись — кнопками внизу.");
                 }
@@ -1070,7 +1622,7 @@ impl App {
                         .clicked()
                     {
                         self.update_status = "Проверка обновлений на GitHub…".into();
-                        self.update_rx = update::spawn_check(true);
+                        self.update_rx = Some(update::spawn_check(true));
                     }
                     if self.update_ready.is_some()
                         && ui.button("Обновить и перезапустить").clicked()
@@ -1159,16 +1711,14 @@ impl App {
                         });
                 });
             if exit {
-                self.fullscreen = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.exit_fullscreen(ctx);
             }
         }
         if self.pip_open {
             self.pip_ui(ctx);
         }
         if self.fullscreen && ui_escape(ctx) {
-            self.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.exit_fullscreen(ctx);
         }
     }
 
@@ -1246,155 +1796,381 @@ impl App {
     }
 
     fn pip_ui(&mut self, ctx: &egui::Context) {
-        // PiP (M-042): no fields around video (cover-fill, no panel
-        // margins), close cross top-right, controls overlay bottom,
-        // mouse resize on edges/corners keeping video aspect ratio,
-        // drag by video moves the window.
+        // PiP (M-042): no fields around video, close cross
+        // top-right, controls overlay bottom, mouse resize on
+        // edges/corners keeping video aspect, drag by video moves
+        // the window. Deferred viewport (M-055): it repaints on
+        // its own cycle while the main window is hidden in the
+        // tray; an immediate viewport only renders from the
+        // parent's pass, and a hidden parent gets no redraws, so
+        // PiP froze. Registration must happen on every main-window
+        // pass while PiP is open, or egui drops the viewport.
         let aspect = self
-            .texture
-            .as_ref()
-            .map(|t| t.size()[0] as f32 / t.size()[1].max(1) as f32)
+            .latest_frame
+            .lock()
+            .unwrap()
+            .snapshot()
+            .map(|(_, f)| f.width as f32 / f.height.max(1) as f32)
             .filter(|a| *a > 0.2 && *a < 5.0)
+            .or_else(|| {
+                self.texture
+                    .as_ref()
+                    .map(|t| t.size()[0] as f32 / t.size()[1].max(1) as f32)
+                    .filter(|a| *a > 0.2 && *a < 5.0)
+            })
             .unwrap_or(16.0 / 9.0);
-        let mut close = false;
-        let mut go_fullscreen = false;
-        let mut pip_width = 480.0f32;
         let pip_id = egui::ViewportId::from_hash_of("pip");
-        ctx.show_viewport_immediate(
-            pip_id,
-            egui::ViewportBuilder::default()
-                .with_title("Aqara G4 — PiP")
-                .with_inner_size([480.0, 480.0 / aspect])
-                .with_always_on_top()
-                .with_decorations(false)
-                .with_resizable(true),
-            |ctx, _class| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(egui::Color32::BLACK))
-                    .show(ctx, |ui| {
-                        let rect = ui.max_rect();
-                        pip_width = rect.width();
-                        if let Some(tex) = &self.texture {
-                            draw_video(ui, tex);
-                        }
-                        // --- resize / move handling ---
-                        let pointer = ui.input(|i| i.pointer.hover_pos());
-                        let edge = pointer.and_then(|p| pip_edge_at(rect, p));
-                        if let Some(e) = edge {
-                            ctx.set_cursor_icon(match e {
-                                PipEdge::Left | PipEdge::Right => egui::CursorIcon::ResizeHorizontal,
-                                PipEdge::Top | PipEdge::Bottom => egui::CursorIcon::ResizeVertical,
-                                PipEdge::TopLeft | PipEdge::BottomRight => egui::CursorIcon::ResizeNwSe,
-                                PipEdge::TopRight | PipEdge::BottomLeft => egui::CursorIcon::ResizeNeSw,
-                            });
-                        }
-                        let response = ui.interact(rect, egui::Id::new("pip_drag"), egui::Sense::drag());
-                        if response.drag_started() {
-                            if let (Some(p), Some(e)) = (pointer, edge) {
-                                self.pip_resize = Some(PipResize {
-                                    start_pointer: p,
-                                    start_size: rect.size(),
-                                    edge: e,
-                                });
-                            } else if pointer.map(|p| p.y < rect.bottom() - 48.0 && !(p.x > rect.right() - 52.0 && p.y < rect.top() + 52.0)).unwrap_or(false) {
-                                ctx.send_viewport_cmd_to(pip_id, egui::ViewportCommand::StartDrag);
-                            }
-                        }
-                        if let Some(resize) = self.pip_resize {
-                            if ui.input(|i| i.pointer.primary_down()) {
-                                if let Some(p) = pointer {
-                                    let d = p - resize.start_pointer;
-                                    let width = match resize.edge {
-                                        PipEdge::Right | PipEdge::TopRight | PipEdge::BottomRight => resize.start_size.x + d.x,
-                                        PipEdge::Left | PipEdge::TopLeft | PipEdge::BottomLeft => resize.start_size.x - d.x,
-                                        PipEdge::Top => (resize.start_size.y - d.y) * aspect,
-                                        PipEdge::Bottom => (resize.start_size.y + d.y) * aspect,
-                                    }
-                                    .clamp(240.0, 1920.0);
-                                    ctx.send_viewport_cmd_to(
-                                        pip_id,
-                                        egui::ViewportCommand::InnerSize(egui::vec2(width, width / aspect)),
-                                    );
-                                }
-                            } else {
-                                self.pip_resize = None;
-                            }
-                        }
-                    });
-                // Controls overlay, bottom-left over the video.
-                egui::Area::new(egui::Id::new("pip_controls"))
-                    .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -8.0))
-                    .order(egui::Order::Foreground)
-                    .show(ctx, |ui| {
-                        egui::Frame::none()
-                            .fill(egui::Color32::from_black_alpha(140))
-                            .rounding(8.0)
-                            .inner_margin(6.0)
-                            .show(ui, |ui| {
-                                ui.spacing_mut().slider_width = 120.0;
-                                ui.horizontal(|ui| {
-                                    if icon_button(ui, if self.muted { Icon::Mute } else { Icon::Sound }, "Звук").clicked() {
-                                        self.muted = !self.muted;
-                                        self.audio.sink().set_muted(self.muted);
-                                    }
-                                    if ui
-                                        .add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).show_value(false))
-                                        .changed()
-                                    {
-                                        self.settings.save();
-                                        self.audio.sink().set_volume(self.settings.volume);
-                                    }
-                                    if icon_button(ui, Icon::Fullscreen, "На весь экран").clicked() {
-                                        go_fullscreen = true;
-                                    }
-                                });
-                            });
-                    });
-                // Close cross, top-right corner.
-                egui::Area::new(egui::Id::new("pip_close"))
-                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
-                    .order(egui::Order::Foreground)
-                    .show(ctx, |ui| {
-                        egui::Frame::none()
-                            .fill(egui::Color32::from_black_alpha(140))
-                            .rounding(8.0)
-                            .inner_margin(4.0)
-                            .show(ui, |ui| {
-                                if icon_button(ui, Icon::Close, "Закрыть").clicked() {
-                                    close = true;
-                                }
-                            });
-                    });
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    close = true;
+        // Restore saved PiP position/size (snapshot from open_pip);
+        // height follows the stream aspect for the saved width.
+        let (pip_size, pip_pos) = match self.pip_restore {
+            Some(g) => (egui::vec2(g.width, g.width / aspect), Some(egui::pos2(g.x, g.y))),
+            None => (egui::vec2(480.0, 480.0 / aspect), None),
+        };
+        let mut pip_builder = egui::ViewportBuilder::default()
+            .with_title("Aqara G4 — PiP")
+            .with_inner_size(pip_size)
+            .with_always_on_top()
+            .with_decorations(false)
+            .with_resizable(true);
+        if let Some(pos) = pip_pos {
+            pip_builder = pip_builder.with_position(pos);
+        }
+        let shared = self.pip_shared.clone();
+        let latest_frame = self.latest_frame.clone();
+        ctx.show_viewport_deferred(pip_id, pip_builder, move |ctx, _class| {
+            pip_deferred_ui(ctx, pip_id, &shared, &latest_frame);
+        });
+    }
+}
+
+/// Tray action decided by the deferred PiP viewport (M-056).
+#[cfg(windows)]
+fn pip_tray_action(id: &str) -> Option<PipCommand> {
+    match id {
+        "quit" => Some(PipCommand::Quit),
+        "open" => Some(PipCommand::Close),
+        _ => None,
+    }
+}
+
+/// While PiP is open the root window is tray-hidden and its
+/// update loop sleeps, so poll_tray() there never runs and tray
+/// «Выход» did nothing (M-056). The deferred PiP viewport keeps
+/// repainting, so it drains the tray receivers itself: quit/open
+/// become PiP commands (which wake the root), other menu ids are
+/// queued for the root to fold in.
+#[cfg(windows)]
+fn pip_poll_tray(shared: &Arc<Mutex<PipShared>>) -> Option<PipCommand> {
+    let mut command = None;
+    while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+        let id: String = event.id.as_ref().to_string();
+        match pip_tray_action(&id) {
+            Some(cmd) => command = Some(cmd),
+            None => shared.lock().unwrap().pending_tray.push(id),
+        }
+    }
+    while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+        if let tray_icon::TrayIconEvent::DoubleClick { .. } = event {
+            command = Some(PipCommand::Close);
+        }
+    }
+    command
+}
+
+#[cfg(not(windows))]
+fn pip_poll_tray(_shared: &Arc<Mutex<PipShared>>) -> Option<PipCommand> {
+    None
+}
+
+/// Deferred PiP viewport body (M-055). Runs on PiP's own repaint
+/// cycle, including while the main window is hidden in the tray
+/// and its update loop is asleep. Frames come from the stream
+/// thread's latest-frame publication, never from main-window
+/// polling; commands back (close/fullscreen) wake the root
+/// window explicitly, and the main window folds geometry and
+/// control changes into settings on its next pass.
+fn pip_deferred_ui(
+    ctx: &egui::Context,
+    pip_id: egui::ViewportId,
+    shared: &Arc<Mutex<PipShared>>,
+    latest_frame: &SharedLatestFrame,
+) {
+    // Keep repainting at video rate on our own: the parent is
+    // tray-hidden and will not drive us.
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    let tray_command = pip_poll_tray(shared);
+
+    // Upload the newest frame exactly once (sequence guard).
+    let snapshot = latest_frame.lock().unwrap().snapshot();
+    let aspect = snapshot
+        .as_ref()
+        .map(|(_, f)| f.width as f32 / f.height.max(1) as f32)
+        .filter(|a| *a > 0.2 && *a < 5.0)
+        .unwrap_or(16.0 / 9.0);
+    let texture = {
+        let mut shared = shared.lock().unwrap();
+        if let Some((seq, frame)) = &snapshot {
+            if shared.texture_seq != Some(*seq) {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                match &mut shared.texture {
+                    Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        shared.texture =
+                            Some(ctx.load_texture("video", image, egui::TextureOptions::LINEAR));
+                    }
                 }
-            },
-        );
-        // PiP window follows stream aspect exactly (M-044): if the
-        // stream proportions change (quality switch), refit height
-        // to the current width — no bars, no cropping.
-        if !close && !go_fullscreen
-            && self.pip_aspect_applied.map(|a| (a - aspect).abs() > 0.005).unwrap_or(true)
+                shared.texture_seq = Some(*seq);
+            }
+        }
+        shared.texture.clone()
+    };
+
+    // Track PiP position/size for the next launch.
+    let geometry = ctx.input(|i| {
+        let v = i.viewport();
+        match (v.outer_rect, v.inner_rect) {
+            (Some(outer), Some(inner)) => Some(WindowGeometry {
+                x: outer.min.x,
+                y: outer.min.y,
+                width: inner.width(),
+                height: inner.height(),
+                maximized: false,
+            }),
+            _ => None,
+        }
+    });
+    if let Some(g) = geometry {
+        shared.lock().unwrap().geometry = Some(g);
+    }
+
+    let mut command: Option<PipCommand> = tray_command;
+    let mut pip_width = 480.0f32;
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().fill(egui::Color32::BLACK))
+        .show(ctx, |ui| {
+            let rect = ui.max_rect();
+            pip_width = rect.width();
+            if let Some(tex) = &texture {
+                draw_video(ui, tex);
+            }
+            // --- resize / move handling ---
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            let edge = pointer.and_then(|p| pip_edge_at(rect, p));
+            if let Some(e) = edge {
+                ctx.set_cursor_icon(match e {
+                    PipEdge::Left | PipEdge::Right => egui::CursorIcon::ResizeHorizontal,
+                    PipEdge::Top | PipEdge::Bottom => egui::CursorIcon::ResizeVertical,
+                    PipEdge::TopLeft | PipEdge::BottomRight => egui::CursorIcon::ResizeNwSe,
+                    PipEdge::TopRight | PipEdge::BottomLeft => egui::CursorIcon::ResizeNeSw,
+                });
+            }
+            let response = ui.interact(rect, egui::Id::new("pip_drag"), egui::Sense::drag());
+            if response.drag_started() {
+                if let (Some(p), Some(e)) = (pointer, edge) {
+                    shared.lock().unwrap().resize = Some(PipResize {
+                        start_pointer: p,
+                        start_size: rect.size(),
+                        edge: e,
+                    });
+                } else if pointer
+                    .map(|p| {
+                        p.y < rect.bottom() - 48.0
+                            && !(p.x > rect.right() - 52.0 && p.y < rect.top() + 52.0)
+                    })
+                    .unwrap_or(false)
+                {
+                    ctx.send_viewport_cmd_to(pip_id, egui::ViewportCommand::StartDrag);
+                }
+            }
+            let resize = shared.lock().unwrap().resize;
+            if let Some(resize) = resize {
+                if ui.input(|i| i.pointer.primary_down()) {
+                    if let Some(p) = pointer {
+                        let d = p - resize.start_pointer;
+                        let width = match resize.edge {
+                            PipEdge::Right | PipEdge::TopRight | PipEdge::BottomRight => {
+                                resize.start_size.x + d.x
+                            }
+                            PipEdge::Left | PipEdge::TopLeft | PipEdge::BottomLeft => {
+                                resize.start_size.x - d.x
+                            }
+                            PipEdge::Top => (resize.start_size.y - d.y) * aspect,
+                            PipEdge::Bottom => (resize.start_size.y + d.y) * aspect,
+                        }
+                        .clamp(240.0, 1920.0);
+                        ctx.send_viewport_cmd_to(
+                            pip_id,
+                            egui::ViewportCommand::InnerSize(egui::vec2(width, width / aspect)),
+                        );
+                    }
+                } else {
+                    shared.lock().unwrap().resize = None;
+                }
+            }
+        });
+    // Controls overlay, bottom-left over the video.
+    egui::Area::new(egui::Id::new("pip_controls"))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -8.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(egui::Color32::from_black_alpha(140))
+                .rounding(8.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = 120.0;
+                    ui.horizontal(|ui| {
+                        let (mut muted, mut volume, audio) = {
+                            let shared = shared.lock().unwrap();
+                            (shared.muted, shared.volume, shared.audio.clone())
+                        };
+                        if icon_button(ui, if muted { Icon::Mute } else { Icon::Sound }, "Звук")
+                            .clicked()
+                        {
+                            muted = !muted;
+                            if let Some(audio) = &audio {
+                                audio.set_muted(muted);
+                            }
+                            let mut shared = shared.lock().unwrap();
+                            shared.muted = muted;
+                            shared.controls_dirty = true;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false))
+                            .changed()
+                        {
+                            if let Some(audio) = &audio {
+                                audio.set_volume(volume);
+                            }
+                            let mut shared = shared.lock().unwrap();
+                            shared.volume = volume;
+                            shared.controls_dirty = true;
+                        }
+                        if icon_button(ui, Icon::Fullscreen, "На весь экран").clicked() {
+                            command = Some(PipCommand::Fullscreen);
+                        }
+                    });
+                });
+        });
+    // Close cross, top-right corner.
+    egui::Area::new(egui::Id::new("pip_close"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(egui::Color32::from_black_alpha(140))
+                .rounding(8.0)
+                .inner_margin(4.0)
+                .show(ui, |ui| {
+                    if icon_button(ui, Icon::Close, "Закрыть").clicked() {
+                        command = Some(PipCommand::Close);
+                    }
+                });
+        });
+    if ctx.input(|i| i.viewport().close_requested()) {
+        command = Some(PipCommand::Close);
+    }
+
+    // PiP window follows stream aspect exactly (M-044): if the
+    // stream proportions change (quality switch), refit height
+    // to the current width — no bars, no cropping.
+    if command.is_none() {
+        let mut shared = shared.lock().unwrap();
+        if shared
+            .aspect_applied
+            .map(|a| (a - aspect).abs() > 0.005)
+            .unwrap_or(true)
         {
-            self.pip_aspect_applied = Some(aspect);
+            shared.aspect_applied = Some(aspect);
+            drop(shared);
             ctx.send_viewport_cmd_to(
                 pip_id,
                 egui::ViewportCommand::InnerSize(egui::vec2(pip_width, pip_width / aspect)),
             );
         }
-        if close {
-            self.pip_open = false;
-            self.pip_resize = None;
-            self.pip_aspect_applied = None;
-        }
-        if go_fullscreen {
-            self.pip_open = false;
-            self.pip_resize = None;
-            self.pip_aspect_applied = None;
-            self.fullscreen = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        }
     }
+
+    if command.is_none() && !shared.lock().unwrap().pending_tray.is_empty() {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    if let Some(command) = command {
+        let root_hwnd = {
+            let mut shared = shared.lock().unwrap();
+            shared.command = Some(command);
+            shared.root_hwnd
+        };
+        // Wake the tray-hidden root window: viewport commands
+        // queued from this pass are applied by the integration
+        // after PiP paints, then the root pass folds the command
+        // in (close PiP / enter fullscreen). Direct Win32
+        // restore first, while the click still gives this
+        // process foreground rights (M-054).
+        platform::bring_window_to_front(root_hwnd);
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::Visible(true),
+        );
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::Minimized(false),
+        );
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        if command == PipCommand::Quit {
+            // Tray «Выход» while PiP is open (M-056): close the
+            // root directly too, in case its pass does not run
+            // before the viewport commands are applied.
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Close,
+            );
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullscreenRequestAction {
+    Done,
+    GiveUp,
+    RestoreAndFocus,
+    EnterFullscreen,
+}
+
+/// What to do this frame for a pending fullscreen request, given
+/// what egui reports about the root viewport (`None` = unknown).
+/// A minimized window cannot take focus, and a fullscreen command
+/// sent while another app holds foreground is dropped on Windows,
+/// so restore/focus first and only then enter fullscreen (M-054).
+fn fullscreen_request_action(
+    fullscreen: Option<bool>,
+    focused: Option<bool>,
+    minimized: Option<bool>,
+    expired: bool,
+) -> FullscreenRequestAction {
+    if fullscreen == Some(true) {
+        return FullscreenRequestAction::Done;
+    }
+    if expired {
+        return FullscreenRequestAction::GiveUp;
+    }
+    if minimized == Some(true) || focused == Some(false) {
+        return FullscreenRequestAction::RestoreAndFocus;
+    }
+    FullscreenRequestAction::EnterFullscreen
+}
+
+/// Hide the main window to the tray only while PiP is open and the
+/// root viewport is not (still) fullscreen: hiding mid-transition
+/// would race the fullscreen exit (M-054).
+fn should_hide_main_for_pip(
+    pip_open: bool,
+    hide_pending: bool,
+    fullscreen: Option<bool>,
+) -> bool {
+    pip_open && hide_pending && fullscreen != Some(true)
 }
 
 fn pip_edge_at(rect: egui::Rect, p: egui::Pos2) -> Option<PipEdge> {
@@ -1575,6 +2351,11 @@ fn ui_escape(ctx: &egui::Context) -> bool {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Persist final window geometry/state (M-054).
+        self.settings.save();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         match self.screen {
@@ -1584,3 +2365,75 @@ impl eframe::App for App {
     }
 }
 
+
+#[cfg(test)]
+mod fullscreen_request_tests {
+    use super::{fullscreen_request_action, FullscreenRequestAction};
+
+    #[test]
+    fn done_once_viewport_reports_fullscreen() {
+        assert_eq!(
+            fullscreen_request_action(Some(true), Some(false), Some(true), true),
+            FullscreenRequestAction::Done
+        );
+    }
+
+    #[test]
+    fn minimized_or_unfocused_root_is_restored_first() {
+        // The M-054 reproduction: PiP closed while another app is
+        // active, root window minimized/unfocused.
+        assert_eq!(
+            fullscreen_request_action(Some(false), Some(false), Some(true), false),
+            FullscreenRequestAction::RestoreAndFocus
+        );
+        assert_eq!(
+            fullscreen_request_action(Some(false), Some(false), Some(false), false),
+            FullscreenRequestAction::RestoreAndFocus
+        );
+        assert_eq!(
+            fullscreen_request_action(None, Some(true), Some(true), false),
+            FullscreenRequestAction::RestoreAndFocus
+        );
+    }
+
+    #[test]
+    fn focused_root_enters_fullscreen() {
+        assert_eq!(
+            fullscreen_request_action(Some(false), Some(true), Some(false), false),
+            FullscreenRequestAction::EnterFullscreen
+        );
+        // Unknown state must not block the transition forever.
+        assert_eq!(
+            fullscreen_request_action(None, None, None, false),
+            FullscreenRequestAction::EnterFullscreen
+        );
+    }
+
+    #[test]
+    fn main_hides_to_tray_only_with_pip_open() {
+        use super::should_hide_main_for_pip;
+        assert!(should_hide_main_for_pip(true, true, Some(false)));
+        assert!(should_hide_main_for_pip(true, true, None));
+        // Fullscreen exit still in flight: wait.
+        assert!(!should_hide_main_for_pip(true, true, Some(true)));
+        assert!(!should_hide_main_for_pip(false, true, Some(false)));
+        assert!(!should_hide_main_for_pip(true, false, Some(false)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_quit_in_pip_maps_to_quit_command() {
+        use super::{pip_tray_action, PipCommand};
+        assert_eq!(pip_tray_action("quit"), Some(PipCommand::Quit));
+        assert_eq!(pip_tray_action("open"), Some(PipCommand::Close));
+        assert_eq!(pip_tray_action("autostart"), None);
+    }
+
+    #[test]
+    fn expired_request_gives_up() {
+        assert_eq!(
+            fullscreen_request_action(Some(false), Some(true), Some(false), true),
+            FullscreenRequestAction::GiveUp
+        );
+    }
+}

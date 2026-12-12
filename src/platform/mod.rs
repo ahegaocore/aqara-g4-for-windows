@@ -26,16 +26,31 @@ impl AutostartMode {
     }
 }
 
+/// Write (or delete) the HKCU Run entry and verify it by reading
+/// it back: success is reported only when the registry actually
+/// holds the exact command for the current exe and mode. Called
+/// from the tray toggle, from the mode submenu, and on every
+/// startup when autostart is enabled in settings (self-heal: the
+/// entry is rewritten to the current exe path, so enabling it in
+/// a dev build and later installing/moving the exe cannot leave
+/// Windows launching a stale path — M-053).
 #[cfg(windows)]
 pub fn apply_autostart(enabled: bool, mode: AutostartMode) -> bool {
     use windows_sys::Win32::System::Registry::*;
-    let exe = std::env::current_exe().unwrap_or_default();
+    let Ok(exe) = std::env::current_exe() else { return false };
     let cmd = format!("\"{}\" --autostart-mode={}", exe.display(), mode.arg());
     unsafe {
         let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0".encode_utf16().collect();
         let name: Vec<u16> = "AqaraG4ForWindows\0".encode_utf16().collect();
         let mut hkey = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
+            &mut hkey,
+        ) != 0
+        {
             return false;
         }
         let ok = if enabled {
@@ -48,18 +63,87 @@ pub fn apply_autostart(enabled: bool, mode: AutostartMode) -> bool {
                 data.as_ptr() as *const u8,
                 (data.len() * 2) as u32,
             ) == 0
+                && read_run_value(hkey, &name).as_deref() == Some(cmd.as_str())
         } else {
-            RegDeleteValueW(hkey, name.as_ptr()) == 0
+            // Deleting an already-absent value is success too.
+            RegDeleteValueW(hkey, name.as_ptr());
+            read_run_value(hkey, &name).is_none()
         };
         RegCloseKey(hkey);
         ok
     }
 }
 
+/// Read the Run value back as a string (None when absent/unreadable).
+#[cfg(windows)]
+unsafe fn read_run_value(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+) -> Option<String> {
+    use windows_sys::Win32::System::Registry::RegQueryValueExW;
+    let mut kind: u32 = 0;
+    let mut bytes: u32 = 0;
+    if RegQueryValueExW(
+        hkey,
+        name.as_ptr(),
+        std::ptr::null(),
+        &mut kind,
+        std::ptr::null_mut(),
+        &mut bytes,
+    ) != 0
+        || bytes == 0
+    {
+        return None;
+    }
+    let mut buf: Vec<u16> = vec![0; (bytes as usize).div_ceil(2)];
+    if RegQueryValueExW(
+        hkey,
+        name.as_ptr(),
+        std::ptr::null(),
+        &mut kind,
+        buf.as_mut_ptr() as *mut u8,
+        &mut bytes,
+    ) != 0
+    {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    String::from_utf16(&buf).ok()
+}
+
 #[cfg(not(windows))]
 pub fn apply_autostart(_enabled: bool, _mode: AutostartMode) -> bool {
     false
 }
+
+/// Restore and foreground a window by HWND (M-054). egui's Focus
+/// command has no effect on a minimized window, and closing PiP
+/// while another application is active can hand foreground back to
+/// that application before the root window is restored — a one-shot
+/// Fullscreen(true) then does nothing visible. Called immediately
+/// on the PiP fullscreen click, while this process still holds
+/// foreground from that click, ShowWindow/BringWindowToTop/
+/// SetForegroundWindow transfer it to the root window reliably.
+#[cfg(windows)]
+pub fn bring_window_to_front(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bring_window_to_front(_hwnd: isize) {}
 
 /// Windows toast notification (cloud events are polled every 10 s;
 /// no push for unofficial clients — established in M-031).
@@ -75,6 +159,36 @@ pub fn notify(title: &str, text: &str) {
 
 #[cfg(not(windows))]
 pub fn notify(_title: &str, _text: &str) {}
+
+/// Doorbell toast with an «Открыть видео» button; clicking the
+/// toast body or the button sends () on `on_click` (M-053).
+/// notify-rust actions do not compile on Windows, so this goes
+/// through tauri-winrt-notification directly. The AUMID matches
+/// the installer shortcuts; if the toast cannot be shown (dev exe
+/// without a registered shortcut), fall back to a plain toast.
+#[cfg(windows)]
+pub fn notify_clickable(
+    title: &str,
+    text: &str,
+    on_click: std::sync::mpsc::Sender<()>,
+) {
+    use tauri_winrt_notification::Toast;
+    let result = Toast::new("AqaraG4ForWindows")
+        .title(title)
+        .text1(text)
+        .add_button("Открыть видео", "open")
+        .on_activated(move |_action| {
+            let _ = on_click.send(());
+            Ok(())
+        })
+        .show();
+    if result.is_err() {
+        notify(title, text);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn notify_clickable(_title: &str, _text: &str, _on_click: std::sync::mpsc::Sender<()>) {}
 
 // Current service name; the Python version used "AqaraHomeForWindows"
 // (KEYRING_SERVICE in app.py). Reading only the new name lost the
@@ -212,14 +326,24 @@ fn parse_mdns_a_records(data: &[u8]) -> Vec<(String, String)> {
 pub fn discover_hub_ip_mdns(timeout: std::time::Duration) -> Option<String> {
     use std::net::UdpSocket;
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.set_read_timeout(Some(std::time::Duration::from_millis(500))).ok()?;
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(200))).ok()?;
     let mut candidates: Vec<(String, String)> = Vec::new();
-    for service in ["_aqara._tcp.local", "_hap._tcp.local", "_aqara-setup._tcp.local"] {
-        let _ = sock.send_to(&mdns_query(service), "224.0.0.251:5353");
-    }
+    let send_queries = |sock: &UdpSocket| {
+        for service in ["_aqara._tcp.local", "_hap._tcp.local", "_aqara-setup._tcp.local"] {
+            let _ = sock.send_to(&mdns_query(service), "224.0.0.251:5353");
+        }
+    };
+    send_queries(&sock);
     let deadline = std::time::Instant::now() + timeout;
+    // Re-ask periodically: right after Windows boot the network may
+    // not be ready for the first query (autostart case, M-053).
+    let mut next_query = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let mut buf = vec![0u8; 65535];
     while std::time::Instant::now() < deadline {
+        if std::time::Instant::now() >= next_query {
+            send_queries(&sock);
+            next_query = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        }
         match sock.recv_from(&mut buf) {
             Ok((n, addr)) => {
                 let data = &buf[..n];
@@ -227,6 +351,15 @@ pub fn discover_hub_ip_mdns(timeout: std::time::Duration) -> Option<String> {
                 let lower = String::from_utf8_lossy(data).to_lowercase();
                 if lower.contains("doorbell repeater") || lower.contains("doorbell") {
                     candidates.push(("Doorbell Repeater".into(), addr.ip().to_string()));
+                }
+                // Early return (M-053): previously this waited out
+                // the full timeout even when the hub answered at
+                // once, adding a flat ~3 s to every start/reconnect.
+                if let Some((_, ip)) = candidates.iter().find(|(name, _)| {
+                    let lower = name.to_lowercase();
+                    lower.contains("doorbell") || lower.contains("aqara")
+                }) {
+                    return Some(ip.clone());
                 }
             }
             Err(_) => continue,
@@ -345,4 +478,25 @@ pub fn timestamp_for_filename() -> String {
 pub fn format_local_timestamp(ts_unix: i64) -> String {
     let (_y, mo, d, h, mi, _s) = civil_local(ts_unix);
     format!("{d:02}.{mo:02} {h:02}:{mi:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_mode_arg_roundtrip() {
+        for mode in [AutostartMode::Window, AutostartMode::Fullscreen, AutostartMode::Pip] {
+            let argv = vec![
+                "aqara-g4-for-windows.exe".to_string(),
+                format!("--autostart-mode={}", mode.arg()),
+            ];
+            assert_eq!(AutostartMode::parse_argv(&argv), Some(mode));
+        }
+        assert_eq!(AutostartMode::parse_argv(&[]), None);
+        assert_eq!(
+            AutostartMode::parse_argv(&["--autostart-mode=bogus".to_string()]),
+            None
+        );
+    }
 }

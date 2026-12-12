@@ -7,7 +7,11 @@
 ; %APPDATA%\AqaraG4ForWindows are kept (user data).
 
 #define MyAppName "Aqara G4 for Windows"
-#define MyAppVersion "0.3.0"
+; Version is passed by build-installer.ps1 from Cargo.toml
+; (/DMyAppVersion=...); the fallback must match Cargo.toml.
+#ifndef MyAppVersion
+#define MyAppVersion "0.3.5"
+#endif
 #define MyAppExeName "aqara-g4-for-windows.exe"
 
 [Setup]
@@ -46,9 +50,9 @@ Source: "..\assets\app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; AppUserModelID: "AqaraG4ForWindows"
 Name: "{group}\Удалить {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon; AppUserModelID: "AqaraG4ForWindows"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent

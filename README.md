@@ -37,6 +37,10 @@ camera on your local network.
 - Device information panel: model, room, firmware, Wi-Fi signal, battery state,
   camera settings (read-only), recent events, and stream diagnostics
 - Windows notifications for camera events, including motion and recognized-face
+  names; a doorbell/visitor toast has an «Открыть видео» button and clicking
+  it brings the video window forward
+- Optional automatic MP4 recording on motion (60 seconds, extended by new
+  motion; toggle in the «Информация» panel)
   text when Aqara's cloud provides it
 - PNG snapshots saved to `Pictures\Aqara G4`
 - MP4 recordings with H.264 video and AAC audio saved to `Videos\Aqara G4`
@@ -87,7 +91,7 @@ Build the installer:
 
 ```powershell
 .\build-installer.ps1
-.\dist\AqaraG4ForWindows-Setup-0.3.0.exe
+.\dist\AqaraG4ForWindows-Setup-0.3.5.exe
 ```
 
 ## First use
@@ -107,7 +111,7 @@ LAN IP address manually.
 
 The app quietly checks the latest release in
 [`ahegaocore/aqara-g4-for-windows`](https://github.com/ahegaocore/aqara-g4-for-windows/releases)
-at startup, at most once per hour. You can also check manually from
+at every startup. You can also check manually from
 **Information → Updates**. Network or GitHub errors do not block sign-in.
 
 When a newer version is available, the app downloads it in the background and

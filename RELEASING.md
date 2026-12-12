@@ -50,7 +50,7 @@ A release without a verifiable sha256 is refused by the app.
 
 ## How the updater behaves (for support questions)
 
-- Silent check at startup, at most once an hour; manual check in
+- Silent check at every startup; manual check in
   «Информация». Offline/API errors never block login; the reason
   is shown in «Информация» → «Обновления».
 - Download only from `github.com/ahegaocore/aqara-g4-for-windows`
